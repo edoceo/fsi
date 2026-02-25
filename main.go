@@ -4,40 +4,48 @@ import (
 	"crypto/sha1"
 	"database/sql"
 	"encoding/hex"
+	"io"
 	"log"
 	"mime"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/rakyll/magicmime"
 
 	_ "modernc.org/sqlite"
 )
 
 // FileInfo represents the file metadata
 type FileInfo struct {
-	Path      string
-	Size      int64
-	Mode      os.FileMode
-	ModTime   time.Time
-	OwnerUID  uint32
-	OwnerGID  uint32
-	SHA1Hash  string
-	MimeType  string
+	Path     string
+	Size     int64
+	Mode     os.FileMode
+	ModTime  time.Time
+	OwnerUID uint32
+	OwnerGID uint32
+	FileHash string
+	MimeType string
+	FileType string
+	FileLink string
 }
 
 // initializeDB creates the database and table if not exists
 func initializeDB(db *sql.DB) {
-	query := `CREATE TABLE IF NOT EXISTS files (
+	query := `CREATE TABLE IF NOT EXISTS file_index (
 		path TEXT PRIMARY KEY,
+		file_type TEXT,
+		mime_type TEXT,
+		hash TEXT,
 		size INTEGER,
 		mode TEXT,
 		mod_time TEXT,
 		owner_uid INTEGER,
 		owner_gid INTEGER,
-		sha1_hash TEXT,
-		mime_type TEXT
+		link TEXT
 	);`
 	_, err := db.Exec(query)
 	if err != nil {
@@ -54,22 +62,84 @@ func computeSHA1(path string) (string, error) {
 	defer file.Close()
 
 	hash := sha1.New()
-	if _, err := file.Copy(hash, file); err != nil {
+	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// detectFileType determines the type of the file
+func detectFileType(info os.FileInfo) string {
+	mode := info.Mode()
+	switch {
+	case mode.IsRegular():
+		return "regular file"
+	case mode.IsDir():
+		return "directory"
+	case mode&os.ModeSymlink != 0:
+		return "symlink"
+	case mode&os.ModeSocket != 0:
+		return "socket"
+	case mode&os.ModeNamedPipe != 0:
+		return "named pipe"
+	case mode&os.ModeDevice != 0:
+		return "device"
+	case mode&os.ModeCharDevice != 0:
+		return "character device"
+	default:
+		return "unknown"
+	}
+}
+
+var mimeDetector = magicmime.New()
+
+func file_mime_type_ex(path string) string {
+
+	mimeType, err := mimeDetector.TypeByFile(path)
+	if err != nil {
+		log.Printf("Error getting MIME type for %s: %v", path, err)
+		mimeType = "application/octet-stream" // Fallback to "unknown" if we can't determine the type
+	}
+
+	return mimeType
+
+}
+
+// Reject List
+
+var reject_pattern_list = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)AutofillStates$`),
+	regexp.MustCompile(`(?i)Cache/Cache_Data`),
+	regexp.MustCompile(`(?i)Default/Code Cache`),
+	regexp.MustCompile(`(?i)\.git$`),
+	regexp.MustCompile(`(?i)node_modules`),
+}
+
+func is_on_reject_list(path string) bool {
+
+	for _, pattern := range reject_pattern_list {
+		if pattern.MatchString(path) {
+			log.Printf("Skipping directory: %s", path)
+			// return true.SkipDir // Skip this directory
+			return true
+		}
+	}
+
+	return false
+}
+
 // scanFiles walks through directories and sends file paths to a channel
 func scanFiles(root string, rootDev uint64, fileChan chan<- string, wg *sync.WaitGroup) {
 	defer close(fileChan)
 	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+
 		if err != nil {
 			log.Printf("Error accessing %s: %v", path, err)
 			return nil
 		}
 
+		// Get Stat
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok {
 			log.Printf("Skipping %s: unable to get stat info", path)
@@ -80,26 +150,58 @@ func scanFiles(root string, rootDev uint64, fileChan chan<- string, wg *sync.Wai
 			return filepath.SkipDir
 		}
 
+		// Update Path
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			log.Printf("Failed to get absolute path of %s: %v", path, err)
+			return nil
+		}
+		path = absPath
+
+		if info.IsDir() {
+			// Check My Reject List
+			if is_on_reject_list(path) {
+				return filepath.SkipDir
+			}
+		}
+
 		if !info.IsDir() {
 			fileChan <- path
 		}
+
 		return nil
 	})
+	log.Println("DONE scanFiles")
 	wg.Done()
 }
 
 // processFiles reads file paths, computes metadata, and sends to the database channel
-func processFiles(fileChan <-chan string, dbChan chan<- FileInfo, wg *sync.WaitGroup) {
+func processFiles(fileChan <-chan string, dbChan chan<- FileInfo, fileWg *sync.WaitGroup) {
+
 	for path := range fileChan {
-		info, err := os.Stat(path)
+
+		info, err := os.Lstat(path)
 		if err != nil {
 			log.Printf("Failed to stat file %s: %v", path, err)
 			continue
 		}
 
 		stat, _ := info.Sys().(*syscall.Stat_t)
-		sha1Hash, _ := computeSHA1(path)
+		fileHash := ""
+		if info.Mode().IsRegular() {
+			fileHash, _ = computeSHA1(path)
+		}
 		mimeType := mime.TypeByExtension(filepath.Ext(path))
+		fileType := detectFileType(info)
+
+		var fileLink string
+		if "symlink" == fileType {
+			fileLink, err = os.Readlink(path) // Get symlink target
+			if err != nil {
+				log.Printf("Error reading symlink %s: %v", path, err)
+				// continue
+			}
+		}
 
 		fileInfo := FileInfo{
 			Path:     path,
@@ -108,25 +210,51 @@ func processFiles(fileChan <-chan string, dbChan chan<- FileInfo, wg *sync.WaitG
 			ModTime:  info.ModTime(),
 			OwnerUID: stat.Uid,
 			OwnerGID: stat.Gid,
-			SHA1Hash: sha1Hash,
+			FileHash: fileHash,
 			MimeType: mimeType,
+			FileType: fileType,
+			FileLink: fileLink,
 		}
 
 		dbChan <- fileInfo
 	}
-	wg.Done()
+	log.Println("DONE processFiles")
+	fileWg.Done()
 }
 
 // insertFiles reads FileInfo from a channel and inserts into the database
 func insertFiles(db *sql.DB, dbChan <-chan FileInfo, wg *sync.WaitGroup) {
+
 	for file := range dbChan {
-		_, err := db.Exec(`INSERT OR REPLACE INTO files (path, size, mode, mod_time, owner_uid, owner_gid, sha1_hash, mime_type) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
-			file.Path, file.Size, file.Mode.String(), file.ModTime.Format(time.RFC3339), file.OwnerUID, file.OwnerGID, file.SHA1Hash, file.MimeType)
+
+		log.Printf("INSERT %s", file.Path)
+
+		// INSERT OR REPLACE INTO file_index (path, size, mode, mod_time, owner_uid, owner_gid, hash, mime_type, file_type)
+		// VALUES (:path, :size, :mode, :mod_time, :owner_uid, :owner_gid, :hash, :mime_type, :file_type);`,
+
+		_, err := db.Exec(`
+		INSERT OR REPLACE INTO file_index (path, size, mode, mod_time, owner_uid, owner_gid, hash, mime_type, file_type, link)
+		VALUES (?,?,?,?,?,?,?,?,?,?);`,
+			file.Path,
+			file.Size,
+			file.Mode.String(),
+			file.ModTime.Format(time.RFC3339),
+			file.OwnerUID,
+			file.OwnerGID,
+			file.FileHash,
+			file.MimeType,
+			file.FileType,
+			file.FileLink,
+		)
+
 		if err != nil {
 			log.Printf("Failed to insert %s: %v", file.Path, err)
+		} else {
+			// rowsAffected, _ := res.RowsAffected()
+			// log.Printf("Inserted %s (affected rows: %d)", file.Path, rowsAffected)
 		}
 	}
+	log.Println("DONE insertFiles")
 	wg.Done()
 }
 
@@ -154,22 +282,34 @@ func main() {
 
 	initializeDB(db)
 
+	var mainWg sync.WaitGroup
+
 	fileChan := make(chan string, 100)
+	var fileWg sync.WaitGroup
+
 	dbChan := make(chan FileInfo, 100)
-	var wg sync.WaitGroup
 
-	wg.Add(1)
-	go scanFiles(root, rootSys.Dev, fileChan, &wg)
+	mainWg.Add(1)
+	go scanFiles(root, rootSys.Dev, fileChan, &mainWg)
 
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go processFiles(fileChan, dbChan, &wg)
+	numWorker := 5
+	for i := 0; i < numWorker; i++ {
+		fileWg.Add(1)
+		go processFiles(fileChan, dbChan, &fileWg)
 	}
 
-	wg.Add(1)
-	go insertFiles(db, dbChan, &wg)
+	mainWg.Add(1)
+	go func() {
+		go insertFiles(db, dbChan, &mainWg)
+	}()
 
-	wg.Wait()
-	close(dbChan)
+	// Wait for Processing
+	go func() {
+		fileWg.Wait()
+		close(dbChan)
+	}()
+
+	log.Println("Waiting...")
+	mainWg.Wait()
 	log.Println("Indexing complete.")
 }
