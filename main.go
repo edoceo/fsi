@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rakyll/magicmime"
+	"github.com/wanglei-coder/go-magic"
 
 	_ "modernc.org/sqlite"
 )
@@ -92,11 +92,12 @@ func detectFileType(info os.FileInfo) string {
 	}
 }
 
-var mimeDetector = magicmime.New()
+// var mimeDetector = magicmime.New()
+var mimeDetector, err = magic.NewMagic(magic.MagicMimeType | magic.MagicSymLink | magic.MagicError)
 
 func file_mime_type_ex(path string) string {
 
-	mimeType, err := mimeDetector.TypeByFile(path)
+	mimeType, err := mimeDetector.FromFile(path)
 	if err != nil {
 		log.Printf("Error getting MIME type for %s: %v", path, err)
 		mimeType = "application/octet-stream" // Fallback to "unknown" if we can't determine the type
